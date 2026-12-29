@@ -42,18 +42,20 @@ flowchart LR
 
 ---
 
-## 压测与单元测试结果（`go test -v ./...` 10/10 全绿）
+## 真实 GPU 多实例 vLLM 压测结果（`cache_salt` 严格冷启动隔离）
 
-### 1. 本地 Mooncake Trace 回放对比（`go run ./cmd/bench --compare-local --trace traces/sample_mooncake_trace.jsonl --concurrency 4 --slo-ttft 60ms`）
+测试环境：**NVIDIA RTX PRO 5000 72GB Blackwell**，单卡同机部署 **2× `vLLM 0.36.0`（`Qwen2.5-7B-Instruct` BF16，`TRITON_ATTN`，单实例 13.9 GiB KV Cache / `max_model_len=8192`，开启 Automatic Prefix Caching）**；负载为 120 条请求 / 16 并发 / 8 共享前缀模板（~1.9K tokens 输入 + 64 tokens 输出），两轮通过 vLLM 原生 **`cache_salt`** 严格隔离冷启动缓存，结果经逐请求 JSON 与 vLLM Prometheus 计数器双口径交叉验算。
 
-| 路由策略 | Avg TTFT | P50 TTFT | P95 TTFT | Goodput (SLO 达标率) | 缓存命中率 | 输出吞吐 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Round-Robin（传统轮询） | 74 ms | 92 ms | 106 ms | 33.3% | 33.3% | 299.7 tok/s |
-| **Prefix-Aware + KV 水位** | **47 ms (-35.8%)** | **32 ms** | **89 ms (-16.1%)** | **66.7% (+33.3 pp)** | **66.7%** | **357.1 tok/s (+19.2%)** |
+| 路由策略 | Avg TTFT | P95 TTFT | P99 TTFT | Avg ITL | SLO 达标率 (`TTFT≤500ms & ITL≤50ms`) | 输出吞吐 | 未命中 Prefill Token | vLLM 实测前缀命中率 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Round-Robin（传统轮询） | 302.3 ms | 1,660.7 ms | 1,902.6 ms | 30.8 ms | 86.7% (104/120) | 433.9 tok/s | 30,518 | 86.77% (14 次冷未命中) |
+| Prefix-Aware（调优前 `wLoad=0.35`） | 374.0 ms | 1,696.0 ms | 1,697.0 ms | 29.0 ms | 70.0% (84/120) | 447.6 tok/s | 34,358 | 85.11% (16 次未命中) |
+| **Prefix-Aware + KV 水位（调优后 `wLoad=0.05`）** | **248.7 ms (-17.7%)** | **1,440.5 ms (-13.3%)** | **1,443.4 ms (-24.1%)** | **29.6 ms (-3.7%)** | **88.3% (106/120)** | **457.6 tok/s (+5.5%)** | **19,254 (-36.9%)** | **91.65% (8 次，触及冷启动理论极限)** |
 
-### 2. 60 请求 / 8 并发混合压测与单测覆盖
-- **Avg TTFT**：`72 ms → 40 ms`（**-44%**），**Prefix Cache 命中率**：`53.3% → 81.7%`，多轮共享前缀 TTFT 加速 **22×**。
-- **10 组单测全覆盖**：vLLM V0/V1 & SGLang Prometheus 解析、KV=93% 自动避让、全集群超水位 `429` 保护、`/v1/chat/completions` 多轮路由、LRU 淘汰、探活摘除/恢复、令牌桶限流、`Singleflight` 防击穿。
+### 关键工程调优发现（实测驱动闭环）
+1. **严格冷启动隔离**：首次测试发现连续跑两轮会导致第二轮吃到残留热缓存；引入 vLLM 原生 **`cache_salt`** 按轮次隔离后，彻底消除热缓存污染。
+2. **定位稳态缓存误驱逐并校准权重**：在 `cache_salt` 隔离压测中发现原 `wInFlight=0.35` 过高——当两节点并发仅相差 3 个请求（`3×0.35=1.05 > 1.0`）时，路由放弃 1,900-token 缓存命中并把稳态请求踢到冷节点，引发 7 次额外冷 Prefill；结合 GPU 真实代价校准至 **`wInFlight=0.05`** 后，8 个模板**全部精准收敛为“1 次冷启动 + 14 次热命中”**（冷未命中 `16 → 8`，未命中 Prefill Token 降 **36.9%**），同时两节点 KV 水位保持 `3.32% vs 3.16%`（`4 vs 4` 并发）完全均衡。
+3. **单测全覆盖**（`go test -v ./...` 11/11 全绿）：涵盖 `cache_salt` 与内容计时、vLLM V0/V1 & SGLang Prometheus 解析、KV=93% 避让、全集群超水位 `429` 准入保护、`/v1/chat/completions` 多轮路由、LRU 淘汰、探活摘除/恢复、令牌桶限流与 `Singleflight` 防击穿。
 
 ---
 

@@ -28,6 +28,7 @@ type TraceItem struct {
 	TimestampMs int64  // 相对到达时间（毫秒）
 	Prompt      string // 构造好的输入文本（相同 hash_ids 会映射为严格一致的文本块，确保 vLLM Prefix Cache 可复用）
 	MaxTokens   int    // 目标输出 token 数
+	CacheSalt   string // vLLM 从首个 KV 块开始隔离，不改变提示词和分词长度
 }
 
 // mooncakeRecord 对应开源 Mooncake Trace JSONL 单行字段
@@ -48,6 +49,8 @@ type reqResult struct {
 	ITLs           []time.Duration // 每个生成 token 之间的真实间隔（Inter-Token Latency）
 	E2E            time.Duration
 	OutputTokens   int
+	PromptTokens   int
+	CachedTokens   int
 	WorkerID       string
 	CacheHitChars  int
 	PromptChars    int
@@ -71,6 +74,10 @@ type Summary struct {
 	P99ITL           time.Duration
 	SLOAttainmentPct float64 // Goodput 达标率：同时满足 TTFT<=sloTTFT 且单请求平均 ITL<=sloITL 的比例
 	OutputTokPerSec  float64
+	OutputTokens     int
+	PromptTokens     int
+	CachedTokens     int
+	SLOMet           int
 	CacheHitRatePct  float64
 	SavedPrefillChar int64
 	WorkerDist       map[string]int
@@ -85,6 +92,8 @@ func main() {
 	numReqs := flag.Int("requests", 120, "内置合成轨迹的请求总数（仅当 --trace 为空时生效）")
 	prefixScale := flag.Int("prefix-scale", 1, "共享前缀长度倍增系数（本地 mock 用 1；真卡 vLLM 建议设为 6~10 构造 ~2K token 长前缀）")
 	outputTokens := flag.Int("output-tokens", 0, "可选：覆盖所有请求的输出 token 数（0 表示沿用轨迹配置；真卡 vLLM 建议 32~64）")
+	promptSalt := flag.String("prompt-salt", "", "本轮共用的 vLLM cache_salt，留空不传")
+	resultsFile := flag.String("results", "", "可选：保存本轮耗时和逐请求数据的 JSON 文件（时间单位为纳秒）")
 	concurrency := flag.Int("concurrency", 12, "最大并发请求数")
 	sloTTFT := flag.Duration("slo-ttft", 120*time.Millisecond, "TTFT SLO 达标红线（真实 7B 模型可设为 500ms~1s）")
 	sloITL := flag.Duration("slo-itl", 30*time.Millisecond, "ITL/TPOT SLO 达标红线（真实 7B 模型可设为 50ms）")
@@ -109,10 +118,14 @@ func main() {
 		fmt.Printf("[Bench] 使用内置 Mooncake 风格混合轨迹（多轮对话 + RAG 共享前缀 + 长短混合），共 %d 条请求，并发=%d，prefix-scale=%d\n",
 			len(items), *concurrency, *prefixScale)
 	}
-	if *outputTokens > 0 {
-		for i := range items {
+	for i := range items {
+		items[i].CacheSalt = *promptSalt
+		if *outputTokens > 0 {
 			items[i].MaxTokens = *outputTokens
 		}
+	}
+	if *promptSalt != "" {
+		fmt.Printf("[Bench] cache_salt=%q\n", *promptSalt)
 	}
 
 	if *compareLocal {
@@ -120,7 +133,7 @@ func main() {
 		return
 	}
 
-	summary := runBenchmark("Target ("+*target+")", *target, *endpoint, *model, items, *concurrency, *sloTTFT, *sloITL)
+	summary := runBenchmark("Target ("+*target+")", *target, *endpoint, *model, items, *concurrency, *sloTTFT, *sloITL, *resultsFile)
 	printSummary(summary, *sloTTFT, *sloITL)
 }
 
@@ -165,11 +178,11 @@ func runLocalComparison(items []TraceItem, concurrency int, sloTTFT, sloITL time
 
 	rrGW, rrClean := makeCluster(false)
 	defer rrClean()
-	rrSum := runBenchmark("Round-Robin (基线)", rrGW.URL, "/v1/completions", "mock", items, concurrency, sloTTFT, sloITL)
+	rrSum := runBenchmark("Round-Robin (基线)", rrGW.URL, "/v1/completions", "mock", items, concurrency, sloTTFT, sloITL, "")
 
 	paGW, paClean := makeCluster(true)
 	defer paClean()
-	paSum := runBenchmark("Prefix-Aware + KV水位", paGW.URL, "/v1/completions", "mock", items, concurrency, sloTTFT, sloITL)
+	paSum := runBenchmark("Prefix-Aware + KV水位", paGW.URL, "/v1/completions", "mock", items, concurrency, sloTTFT, sloITL, "")
 
 	fmt.Println()
 	fmt.Println("==========================================================================================")
@@ -190,7 +203,7 @@ func runLocalComparison(items []TraceItem, concurrency int, sloTTFT, sloITL time
 	}
 }
 
-func runBenchmark(label, baseURL, endpoint, model string, items []TraceItem, concurrency int, sloTTFT, sloITL time.Duration) Summary {
+func runBenchmark(label, baseURL, endpoint, model string, items []TraceItem, concurrency int, sloTTFT, sloITL time.Duration, resultsFile string) Summary {
 	client := &http.Client{
 		Transport: &http.Transport{
 			MaxIdleConns:        512,
@@ -218,30 +231,37 @@ func runBenchmark(label, baseURL, endpoint, model string, items []TraceItem, con
 	wg.Wait()
 	totalDur := time.Since(benchStart)
 
-	return aggregate(label, results, totalDur, sloTTFT, sloITL)
+	summary := aggregate(label, results, totalDur, sloTTFT, sloITL)
+	if resultsFile != "" {
+		report := map[string]any{"summary": summary, "requests": results, "slo_ttft_ns": sloTTFT, "slo_itl_ns": sloITL}
+		if len(items) > 0 {
+			report["cache_salt"] = items[0].CacheSalt
+		}
+		data, err := json.Marshal(report)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile(resultsFile, data, 0644); err != nil {
+			log.Fatal(err)
+		}
+	}
+	return summary
 }
 
 func sendStreamingRequest(client *http.Client, fullURL, endpoint, model string, item TraceItem) reqResult {
-	var bodyBytes []byte
-	if strings.Contains(endpoint, "/chat/completions") {
-		payload := map[string]any{
-			"model":      model,
-			"max_tokens": item.MaxTokens,
-			"stream":     true,
-			"messages": []map[string]string{
-				{"role": "user", "content": item.Prompt},
-			},
-		}
-		bodyBytes, _ = json.Marshal(payload)
-	} else {
-		payload := map[string]any{
-			"model":      model,
-			"prompt":     item.Prompt,
-			"max_tokens": item.MaxTokens,
-			"stream":     true,
-		}
-		bodyBytes, _ = json.Marshal(payload)
+	payload := map[string]any{"model": model, "max_tokens": item.MaxTokens, "stream": true}
+	if item.CacheSalt != "" {
+		payload["cache_salt"] = item.CacheSalt
+		payload["stream_options"] = map[string]bool{"include_usage": true}
 	}
+	if strings.Contains(endpoint, "/chat/completions") {
+		payload["messages"] = []map[string]string{
+			{"role": "user", "content": item.Prompt},
+		}
+	} else {
+		payload["prompt"] = item.Prompt
+	}
+	bodyBytes, _ := json.Marshal(payload)
 
 	start := time.Now()
 	req, err := http.NewRequest(http.MethodPost, fullURL, bytes.NewReader(bodyBytes))
@@ -271,20 +291,41 @@ func sendStreamingRequest(client *http.Client, fullURL, endpoint, model string, 
 		return res
 	}
 
-	// 逐行读取 SSE 流，精准记录首个有效 token 的 TTFT 与后续每个 token 的 ITL！
+	// 仅按有内容的 SSE 分片计时。输出 token 数优先使用服务端 usage。
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 16*1024), 512*1024)
 	var prevTokTime time.Time
+	done := false
+	var usage *streamUsage
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
+		if data == "[DONE]" {
+			done = true
+			break
+		}
+		if data == "" {
 			continue
 		}
 		now := time.Now()
+		var chunk streamChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			res.Err = err
+			return res
+		}
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+			res.Err = fmt.Errorf("SSE error: %s", chunk.Error)
+			return res
+		}
+		if chunk.Usage != nil {
+			usage = chunk.Usage
+		}
+		if !chunk.hasContent() {
+			continue
+		}
 		res.OutputTokens++
 		if res.TTFT == 0 {
 			res.TTFT = now.Sub(start)
@@ -296,8 +337,48 @@ func sendStreamingRequest(client *http.Client, fullURL, endpoint, model string, 
 	res.E2E = time.Since(start)
 	if err := scanner.Err(); err != nil {
 		res.Err = err
+	} else if !done || res.OutputTokens == 0 {
+		res.Err = fmt.Errorf("SSE 流无内容或提前结束")
+	}
+	if usage != nil {
+		res.OutputTokens = usage.CompletionTokens
+		res.PromptTokens = usage.PromptTokens
+		res.CachedTokens = usage.Details.CachedTokens
 	}
 	return res
+}
+
+type streamUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	Details          struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
+type streamChunk struct {
+	Token   string          `json:"token"` // MockWorker
+	Error   json.RawMessage `json:"error"`
+	Usage   *streamUsage    `json:"usage"`
+	Choices []struct {
+		Text  string `json:"text"`
+		Delta struct {
+			Content   string `json:"content"`
+			Reasoning string `json:"reasoning"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
+func (c streamChunk) hasContent() bool {
+	if c.Token != "" {
+		return true
+	}
+	for _, ch := range c.Choices {
+		if ch.Text != "" || ch.Delta.Content != "" || ch.Delta.Reasoning != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func aggregate(label string, results []reqResult, totalDur time.Duration, sloTTFT, sloITL time.Duration) Summary {
@@ -309,13 +390,12 @@ func aggregate(label string, results []reqResult, totalDur time.Duration, sloTTF
 	}
 
 	var (
-		ttfts        []time.Duration
-		allITLs      []time.Duration
-		totalTokens  int
-		cacheHits    int
-		sloMetCount  int
-		ttftSum      time.Duration
-		itlSum       time.Duration
+		ttfts       []time.Duration
+		allITLs     []time.Duration
+		cacheHits   int
+		sloMetCount int
+		ttftSum     time.Duration
+		itlSum      time.Duration
 	)
 
 	for _, r := range results {
@@ -334,7 +414,9 @@ func aggregate(label string, results []reqResult, totalDur time.Duration, sloTTF
 		s.SuccessReqs++
 		ttfts = append(ttfts, r.TTFT)
 		ttftSum += r.TTFT
-		totalTokens += r.OutputTokens
+		s.OutputTokens += r.OutputTokens
+		s.PromptTokens += r.PromptTokens
+		s.CachedTokens += r.CachedTokens
 		if r.WorkerID != "" {
 			s.WorkerDist[r.WorkerID]++
 		}
@@ -371,6 +453,7 @@ func aggregate(label string, results []reqResult, totalDur time.Duration, sloTTF
 		s.P95ITL = percentile(allITLs, 0.95)
 		s.P99ITL = percentile(allITLs, 0.99)
 	}
+	s.SLOMet = sloMetCount
 	if s.TotalReqs > 0 {
 		s.SLOAttainmentPct = float64(sloMetCount) / float64(s.TotalReqs) * 100.0
 	}
@@ -378,7 +461,7 @@ func aggregate(label string, results []reqResult, totalDur time.Duration, sloTTF
 		s.CacheHitRatePct = float64(cacheHits) / float64(s.SuccessReqs) * 100.0
 	}
 	if totalDur.Seconds() > 0 {
-		s.OutputTokPerSec = float64(totalTokens) / totalDur.Seconds()
+		s.OutputTokPerSec = float64(s.OutputTokens) / totalDur.Seconds()
 	}
 	return s
 }
@@ -405,8 +488,13 @@ func printSummary(s Summary, sloTTFT, sloITL time.Duration) {
 		s.AvgTTFT.Round(time.Millisecond), s.P50TTFT.Round(time.Millisecond), s.P95TTFT.Round(time.Millisecond), s.P99TTFT.Round(time.Millisecond))
 	fmt.Printf("  ITL 延迟 : Avg=%7v | P95=%7v | P99=%7v\n",
 		s.AvgITL.Round(time.Millisecond), s.P95ITL.Round(time.Millisecond), s.P99ITL.Round(time.Millisecond))
-	fmt.Printf("  核心指标 : SLO达标率(Goodput)=%5.1f%% (TTFT<=%v & ITL<=%v) | 缓存命中率=%5.1f%% | 省去Prefill=%d chars\n",
-		s.SLOAttainmentPct, sloTTFT, sloITL, s.CacheHitRatePct, s.SavedPrefillChar)
+	fmt.Printf("  SLO达标率=%5.1f%% (%d/%d, TTFT<=%v & 平均ITL<=%v) | 输出=%d tokens\n",
+		s.SLOAttainmentPct, s.SLOMet, s.TotalReqs, sloTTFT, sloITL, s.OutputTokens)
+	if s.PromptTokens > 0 {
+		fmt.Printf("  vLLM usage 输入=%d tokens | 缓存命中=%d tokens\n", s.PromptTokens, s.CachedTokens)
+	} else if s.SavedPrefillChar > 0 {
+		fmt.Printf("  Mock 缓存命中率=%5.1f%% | 省去Prefill=%d chars\n", s.CacheHitRatePct, s.SavedPrefillChar)
+	}
 	if len(s.WorkerDist) > 0 {
 		fmt.Printf("  节点分布 : %v\n", s.WorkerDist)
 	}

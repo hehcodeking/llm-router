@@ -192,8 +192,8 @@ func isOverloaded(m BackendMetrics, policy AdmissionPolicy) bool {
 
 // scoreBackend 计算单个节点的联合路由得分（越高越优先）：
 //   - 正项：前缀缓存命中率 hitRatio * 1.0（减少重复 Prefill 计算、降低 TTFT）
-//   - 负项 1：实时在途负载 max(InFlight, RunningReqs) * 0.35（防止瞬时扎堆）
-//   - 负项 2：真实 GPU KV Cache 使用率惩罚（平滑避让高显存水位节点；超过 80% 启用陡峭非线性惩罚防抢占）
+//   - 负项 1：实时在途负载 max(InFlight, RunningReqs) * 0.05（冷启动严格均衡，避免轻微并发差误杀长前缀缓存命中）
+//   - 负项 2：真实 GPU KV Cache 使用率惩罚（超过 80% 启用陡峭非线性高压惩罚提前疏散，防止触发 vLLM Preemption）
 //   - 负项 3：引擎内部 Waiting 排队深度惩罚（避免新请求钻进长队造成队头阻塞）
 func scoreBackend(b *Backend, hits map[string]int, totalBlocks int) float64 {
 	hitRatio := 0.0
@@ -208,15 +208,15 @@ func scoreBackend(b *Backend, hits map[string]int, totalBlocks int) float64 {
 		effectiveLoad = m.RunningReqs
 	}
 
-	score := hitRatio*1.0 - float64(effectiveLoad)*0.35
+	score := hitRatio*1.0 - float64(effectiveLoad)*0.05
 	if m.HasData {
 		// 线性显存压力项 + 超过 80% 后的陡峭高压惩罚（提前疏散流量，避免触发 vLLM Preemption）
-		kvPenalty := m.KVCacheUsage * 0.80
+		kvPenalty := m.KVCacheUsage * 0.50
 		if m.KVCacheUsage > 0.80 {
 			kvPenalty += (m.KVCacheUsage - 0.80) * 6.0
 		}
 		score -= kvPenalty
-		score -= float64(m.WaitingReqs) * 0.50
+		score -= float64(m.WaitingReqs) * 0.25
 	}
 	return score
 }

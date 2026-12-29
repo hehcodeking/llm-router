@@ -36,10 +36,12 @@ if [[ -d ".venv/bin" ]]; then
   export PATH="$PWD/.venv/bin:$PATH"
 fi
 PIDS_TO_CLEAN=()
+rpid=""
 
 cleanup() {
   echo ""
   echo "[Cleanup] 正在关闭脚本启动的网关与推理进程..."
+  if [[ -n "$rpid" ]]; then kill "$rpid" 2>/dev/null || true; fi
   for pid in "${PIDS_TO_CLEAN[@]:-}"; do
     if kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
@@ -60,7 +62,7 @@ if command -v nvidia-smi >/dev/null 2>&1; then
 fi
 
 # 1. 编译或复用预编译的 Go 网关 (bin/router) 与压测工具 (bin/bench)
-if [[ -x "bin/router" && -x "bin/bench" ]]; then
+if [[ -x "bin/router" && -x "bin/bench" ]] && ./bin/bench -help 2>&1 | grep -F -- '-prompt-salt' >/dev/null; then
   echo "[Step 1/4] 检测到预编译二进制 bin/router 与 bin/bench，跳过 go build。"
 else
   echo "[Step 1/4] 编译 Go 网关 (bin/router) 与压测工具 (bin/bench)..."
@@ -83,6 +85,8 @@ if [[ "$SKIP_START_VLLM" == "0" ]]; then
       --host 127.0.0.1 \
       --port "${port}" \
       --enable-prefix-caching \
+      --attention-backend TRITON_ATTN \
+      --enable-prompt-tokens-details \
       --max-model-len "${MAX_MODEL_LEN}" \
       --gpu-memory-utilization "${GPU_MEM_UTIL}" \
       > "${log_file}" 2>&1 &
@@ -130,7 +134,7 @@ snapshot_vllm_prefix_stats() {
   local queries=0
   for url in "${BACKEND_LIST[@]}"; do
     local metrics
-    metrics=$(curl -sf "${url}/metrics" || true)
+    metrics=$(curl -fsS "${url}/metrics") || return 1
     local h q
     h=$(echo "$metrics" | awk '/^vllm:prefix_cache_hits(_total)?(\{| )/ {s+=$NF} END {printf "%.0f", s+0}')
     q=$(echo "$metrics" | awk '/^vllm:prefix_cache_queries(_total)?(\{| )/ {s+=$NF} END {printf "%.0f", s+0}')
@@ -157,16 +161,23 @@ run_phase() {
     -metrics-interval 500ms \
     -kv-watermark "${KV_WATERMARK}" \
     > "logs/router_${strat}.log" 2>&1 &
-  local rpid=$!
+  rpid=$!
 
   for _ in $(seq 1 30); do
+    if ! kill -0 "$rpid" 2>/dev/null; then
+      tail -n 10 "logs/router_${strat}.log" >&2
+      exit 1
+    fi
     if curl -sf "http://127.0.0.1:${ROUTER_PORT}/health" >/dev/null 2>&1; then
       break
     fi
     sleep 0.2
   done
 
-  read -r hits_before queries_before <<< "$(snapshot_vllm_prefix_stats)"
+  curl -fsS "http://127.0.0.1:${ROUTER_PORT}/health" >/dev/null
+  local before after hits_before queries_before hits_after queries_after
+  before=$(snapshot_vllm_prefix_stats)
+  read -r hits_before queries_before <<< "$before"
 
   local trace_args=()
   if [[ -n "$TRACE_FILE" ]]; then
@@ -179,6 +190,8 @@ run_phase() {
     -target "http://127.0.0.1:${ROUTER_PORT}" \
     -endpoint /v1/chat/completions \
     -model "${MODEL}" \
+    -prompt-salt "${strat}" \
+    -results "logs/bench_${strat}.json" \
     "${trace_args[@]}" \
     -prefix-scale "${PREFIX_SCALE}" \
     -output-tokens "${OUTPUT_TOKENS}" \
@@ -186,18 +199,23 @@ run_phase() {
     -slo-ttft "${SLO_TTFT}" \
     -slo-itl "${SLO_ITL}"
 
-  read -r hits_after queries_after <<< "$(snapshot_vllm_prefix_stats)"
+  after=$(snapshot_vllm_prefix_stats)
+  read -r hits_after queries_after <<< "$after"
+  echo "  [vLLM 累计计数] hits: ${hits_before} -> ${hits_after}, queries: ${queries_before} -> ${queries_after}"
   local dhits=$((hits_after - hits_before))
   local dqueries=$((queries_after - queries_before))
   if [[ "$dqueries" -gt 0 ]]; then
     local rate
     rate=$(awk -v h="$dhits" -v q="$dqueries" 'BEGIN {printf "%.2f%%", (h/q)*100}')
     echo "  [vLLM 引擎实测 Prefix Cache] 命中 Token = ${dhits} / 查询 Token = ${dqueries} | 真实前缀命中率 = ${rate}"
+  else
+    echo "  [WARN] 缺少有效的前缀缓存查询增量，不能据此计算命中率。" >&2
   fi
   echo "  [网关实时 KV 水位快照] $(curl -sf "http://127.0.0.1:${ROUTER_PORT}/gateway/metrics" || true)"
 
   kill "$rpid" 2>/dev/null || true
   wait "$rpid" 2>/dev/null || true
+  rpid=""
   sleep 1
 }
 
