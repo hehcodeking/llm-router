@@ -32,6 +32,9 @@ TRACE_FILE="${TRACE_FILE:-}"
 KV_WATERMARK="${KV_WATERMARK:-0.90}"
 
 mkdir -p logs bin
+if [[ -d ".venv/bin" ]]; then
+  export PATH="$PWD/.venv/bin:$PATH"
+fi
 PIDS_TO_CLEAN=()
 
 cleanup() {
@@ -56,10 +59,14 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv
 fi
 
-# 1. 编译 Go 网关与压测工具
-echo "[Step 1/4] 编译 Go 网关 (bin/router) 与压测工具 (bin/bench)..."
-go build -o bin/router ./cmd/router
-go build -o bin/bench ./cmd/bench
+# 1. 编译或复用预编译的 Go 网关 (bin/router) 与压测工具 (bin/bench)
+if [[ -x "bin/router" && -x "bin/bench" ]]; then
+  echo "[Step 1/4] 检测到预编译二进制 bin/router 与 bin/bench，跳过 go build。"
+else
+  echo "[Step 1/4] 编译 Go 网关 (bin/router) 与压测工具 (bin/bench)..."
+  go build -o bin/router ./cmd/router
+  go build -o bin/bench ./cmd/bench
+fi
 
 # 2. 启动或检查多卡真实 vLLM 实例
 BACKEND_LIST=()
@@ -113,8 +120,8 @@ snapshot_vllm_prefix_stats() {
     local metrics
     metrics=$(curl -sf "${url}/metrics" || true)
     local h q
-    h=$(echo "$metrics" | awk '/^vllm:prefix_cache_hits_total(\{| )/ {s+=$NF} END {printf "%.0f", s+0}')
-    q=$(echo "$metrics" | awk '/^vllm:prefix_cache_queries_total(\{| )/ {s+=$NF} END {printf "%.0f", s+0}')
+    h=$(echo "$metrics" | awk '/^vllm:prefix_cache_hits(_total)?(\{| )/ {s+=$NF} END {printf "%.0f", s+0}')
+    q=$(echo "$metrics" | awk '/^vllm:prefix_cache_queries(_total)?(\{| )/ {s+=$NF} END {printf "%.0f", s+0}')
     hits=$((hits + h))
     queries=$((queries + q))
   done
