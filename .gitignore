@@ -1,0 +1,17 @@
+# IDE & Editor
+.idea/
+.vscode/
+*.swp
+*.iml
+
+# Build & Runtime outputs
+*.exe
+*.out
+*.test
+/bin/
+/dist/
+/logs/
+
+# Local scratch practice files
+pkg/router/a.go
+pkg/worker/zzd.go

@@ -1,0 +1,128 @@
+# ==============================================================================
+# 1. LLM-Router（Go Prefix-Aware 智能推理网关）Deployment + Service
+# ==============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-router
+  labels:
+    app: llm-router
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: llm-router
+  template:
+    metadata:
+      labels:
+        app: llm-router
+    spec:
+      terminationGracePeriodSeconds: 15 # 配合 main.go 的 SIGTERM 优雅关机
+      containers:
+        - name: llm-router
+          image: llm-router:v1
+          ports:
+            - containerPort: 8000
+          args:
+            - "-port=8000"
+            - "-health-path=/health"
+            - "-backends=http://vllm-0.vllm-headless:8000,http://vllm-1.vllm-headless:8000"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          # 就绪探针：失败只摘流量，不杀 Pod
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          # 存活探针：连续失败则判定死锁，强杀重启 Pod
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-router-svc
+spec:
+  selector:
+    app: llm-router
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 8000
+  type: ClusterIP
+
+---
+# ==============================================================================
+# 2. vLLM GPU 推理节点示例（展示 startupProbe 防加载权重误杀 + nvidia.com/gpu）
+# ==============================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vllm
+spec:
+  serviceName: vllm-headless
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vllm
+  template:
+    metadata:
+      labels:
+        app: vllm
+    spec:
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          args:
+            - "--model=Qwen/Qwen2.5-7B-Instruct"
+            - "--enable-prefix-caching"
+            - "--port=8000"
+          ports:
+            - containerPort: 8000
+          resources:
+            requests:
+              nvidia.com/gpu: "1" # 原生 K8s GPU 必须按整数申请
+            limits:
+              nvidia.com/gpu: "1"
+          # 启动探针：最多给 30 * 10s = 5 分钟加载权重和录 CUDA Graph，防止被 livenessProbe 误杀！
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            failureThreshold: 30
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 15
+---
+# Headless Service（clusterIP: None）：为每个 vLLM Pod 提供固定 DNS（vllm-0.vllm-headless）
+# 让上层 llm-router 直接精准路由到有 KV Cache 的具体 Pod，而不是被普通 Service 随机打散！
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-headless
+spec:
+  clusterIP: None
+  selector:
+    app: vllm
+  ports:
+    - port: 8000
+      targetPort: 8000
