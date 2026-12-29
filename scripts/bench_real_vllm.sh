@@ -68,7 +68,7 @@ else
   go build -o bin/bench ./cmd/bench
 fi
 
-# 2. 启动或检查多卡真实 vLLM 实例
+# 2. 启动或检查多卡/同卡多实例真实 vLLM
 BACKEND_LIST=()
 if [[ "$SKIP_START_VLLM" == "0" ]]; then
   IFS=',' read -ra GPU_ARR <<< "$GPUS"
@@ -77,6 +77,7 @@ if [[ "$SKIP_START_VLLM" == "0" ]]; then
     port=$((BASE_PORT + idx))
     url="http://127.0.0.1:${port}"
     BACKEND_LIST+=("$url")
+    log_file="logs/vllm_gpu${gpu_id}_${port}.log"
     echo "[Step 2/4] 在 GPU ${gpu_id} 启动 vLLM 实例 (${url})，开启 Automatic Prefix Caching..."
     CUDA_VISIBLE_DEVICES="${gpu_id}" vllm serve "${MODEL}" \
       --host 127.0.0.1 \
@@ -84,8 +85,29 @@ if [[ "$SKIP_START_VLLM" == "0" ]]; then
       --enable-prefix-caching \
       --max-model-len "${MAX_MODEL_LEN}" \
       --gpu-memory-utilization "${GPU_MEM_UTIL}" \
-      > "logs/vllm_gpu${gpu_id}_${port}.log" 2>&1 &
-    PIDS_TO_CLEAN+=("$!")
+      > "${log_file}" 2>&1 &
+    vpid=$!
+    PIDS_TO_CLEAN+=("${vpid}")
+
+    # 关键：逐个等待就绪再起下一个！防止同卡双实例并发加载权重时，
+    # vLLM 显存 Profiling (init_free - cur_free) 把对方刚加载的权重误算成自己的 non_torch_memory 导致 Available KV < 0！
+    echo "[Step 2/4] 等待 ${url} /health 就绪 (PID=${vpid})..."
+    for retry in $(seq 1 180); do
+      if curl -sf "${url}/health" >/dev/null 2>&1; then
+        echo "  [OK] ${url} 已就绪！"
+        break
+      fi
+      if ! kill -0 "${vpid}" 2>/dev/null; then
+        echo "  [ERR] ${url} 进程已提前退出，请查看 ${log_file}："
+        tail -n 20 "${log_file}" || true
+        exit 1
+      fi
+      if [[ "$retry" -eq 180 ]]; then
+        echo "  [ERR] ${url} 启动超时，请检查 ${log_file}！"
+        exit 1
+      fi
+      sleep 2
+    done
     idx=$((idx + 1))
   done
   BACKENDS=$(IFS=','; echo "${BACKEND_LIST[*]}")
@@ -95,22 +117,12 @@ else
     exit 1
   fi
   IFS=',' read -ra BACKEND_LIST <<< "$BACKENDS"
-fi
-
-echo "[Step 2/4] 等待所有 vLLM 实例 /health 就绪..."
-for url in "${BACKEND_LIST[@]}"; do
-  for retry in $(seq 1 180); do
-    if curl -sf "${url}/health" >/dev/null 2>&1; then
-      echo "  [OK] ${url} 已就绪！"
-      break
-    fi
-    if [[ "$retry" -eq 180 ]]; then
-      echo "  [ERR] ${url} 启动超时，请检查 logs/ 下的 vLLM 日志！"
-      exit 1
-    fi
-    sleep 2
+  echo "[Step 2/4] 检查外部 vLLM 实例 /health 就绪..."
+  for url in "${BACKEND_LIST[@]}"; do
+    curl -sf "${url}/health" >/dev/null 2>&1 || { echo "  [ERR] ${url} 不可达"; exit 1; }
+    echo "  [OK] ${url} 已就绪！"
   done
-done
+fi
 
 # 辅助函数：汇总所有 vLLM 实例暴露的真实 Prefix Cache 命中 token / 查询 token
 snapshot_vllm_prefix_stats() {
